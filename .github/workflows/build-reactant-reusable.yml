@@ -4,9 +4,9 @@ on:
   workflow_call:
     secrets:
       ENZYMEAD_BOT_ID:
-        required: true
+        required: false
       ENZYMEAD_BOT_PRIVATE_KEY:
-        required: true
+        required: false
     inputs:
       julia_version:
         description: 'Julia version'
@@ -49,7 +49,10 @@ env:
 jobs:
   define-matrix:
     name: Define matrix
-    runs-on: 'ubuntu-latest'
+    runs-on: 'linux-x86-n4-32'
+    container:
+      image: 'ghcr.io/enzymead/reactant-docker-images@sha256:cd45d851f5ea544f88d042eafefa53d948c229fffcab6189019324e3b02b505a'
+    timeout-minutes: 30
 
     outputs:
       platforms: ${{ steps.gen-platforms.outputs.platforms }}
@@ -71,16 +74,15 @@ jobs:
           if [[ -f ./clean_products.sh ]]; then
               sudo ./clean_products.sh
           fi
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           repository: 'EnzymeAD/ReactantBuilder'
           ref: ${{ inputs.reactantbuilder_ref == '' && github.sha || inputs.reactantbuilder_ref }}
-      - uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
           version: '${{ inputs.julia_version }}'
       - name: Load Julia packages from cache
-        id: julia-cache
-        uses: julia-actions/cache@v2
+        uses: julia-actions/cache@v3
       - name: Instantiate environment
         timeout-minutes: 20
         shell: julia --color=yes {0}
@@ -128,6 +130,7 @@ jobs:
   build-platforms:
     name: Build ${{ matrix.platform }}
     runs-on: ${{ inputs.os }}
+    timeout-minutes: 150
 
     needs: define-matrix
     strategy:
@@ -167,16 +170,15 @@ jobs:
           if [[ -f ./clean_products.sh ]]; then
               sudo ./clean_products.sh
           fi
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           repository: 'EnzymeAD/ReactantBuilder'
           ref: ${{ inputs.reactantbuilder_ref == '' && github.sha || inputs.reactantbuilder_ref }}
-      - uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
           version: '${{ inputs.julia_version }}'
       # - name: Load Julia packages from cache
-      #   id: julia-cache
-      #   uses: julia-actions/cache@v2
+      #   uses: julia-actions/cache@v3
       - name: Instantiate environment
         timeout-minutes: 20
         shell: julia --color=yes {0}
@@ -190,12 +192,13 @@ jobs:
               sed -i 's/reactant_commit = ".*"/reactant_commit = "'${{ inputs.reactant_commit }}'"/' R/Reactant/build_tarballs.jl
           fi
       - name: Build Reactant
+        timeout-minutes: 120
         run: |
           julia --color=yes --threads=16 build_tarballs.jl --verbose ${{ matrix.platform }}
         working-directory: ${{ inputs.build_project }}
         env:
           ENZYME_JAX_COMMIT: ${{ inputs.enzyme_jax_commit }}
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: products-${{ matrix.platform }}
           path: ${{ inputs.build_project }}/products
@@ -208,16 +211,39 @@ jobs:
           sudo ./clean_builds.sh
           sudo ./clean_products.sh
 
+  # Dummy job that we can use as single job to identify successful builds, for
+  # example to mark required jobs in CI settings
+  all-builds-successful:
+    name: Successful builds
+    runs-on: 'linux-x86-n4-32'
+    container:
+      image: 'ghcr.io/enzymead/reactant-docker-images@sha256:cd45d851f5ea544f88d042eafefa53d948c229fffcab6189019324e3b02b505a'
+    timeout-minutes: 5
+    needs: build-platforms
+    if: ${{ always() }}
+    steps:
+      - name: Check build results
+        shell: bash
+        run: |
+          echo "build-platforms result: ${{ needs.build-platforms.result }}"
+          if [[ "${{ needs.build-platforms.result }}" == "success" ]]; then
+              exit 0
+          else
+              exit 1
+          fi
+
   register:
     name: Register
-    runs-on: 'ubuntu-latest'
+    runs-on: 'linux-x86-n4-32'
+    container:
+      image: 'ghcr.io/enzymead/reactant-docker-images@sha256:cd45d851f5ea544f88d042eafefa53d948c229fffcab6189019324e3b02b505a'
+    timeout-minutes: 60
     # We only register on commits on `main` in the `EnzymeAD/ReactantBuilder` repo.
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'EnzymeAD/ReactantBuilder' }}
-
-    needs: build-platforms
+    needs: all-builds-successful
 
     steps:
-      - uses: actions/create-github-app-token@v2
+      - uses: actions/create-github-app-token@v3
         id: generate_token
         with:
           app-id: "${{ secrets.ENZYMEAD_BOT_ID }}"
@@ -227,7 +253,7 @@ jobs:
             Reactant_jll.jl
             ReactantBuilder
             General
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           repository: 'EnzymeAD/ReactantBuilder'
           ref: ${{ inputs.reactantbuilder_ref == '' && github.sha || inputs.reactantbuilder_ref }}
@@ -245,13 +271,12 @@ jobs:
           PRODUCTS_DIR=${{ inputs.build_project }}/products
           mkdir -p "${PRODUCTS_DIR}"
           echo "PRODUCTS_DIR=${PRODUCTS_DIR}" >> "${GITHUB_ENV}"
-      - uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
           version: '${{ inputs.julia_version }}'
       - name: Load Julia packages from cache
-        id: julia-cache
-        uses: julia-actions/cache@v2
-      - uses: actions/download-artifact@v6
+        uses: julia-actions/cache@v3
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
           path: ${{ env.PRODUCTS_DIR }}
@@ -284,11 +309,3 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.generate_token.outputs.token }}
           JLBUILD_GITHUB_TOKEN: ${{ secrets.JLBUILD_GITHUB_TOKEN }}
-      - name: Save Julia depot cache on cancel or failure
-        id: julia-cache-save
-        if: cancelled() || failure()
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ${{ steps.julia-cache.outputs.cache-paths }}
-          key: ${{ steps.julia-cache.outputs.cache-key }}

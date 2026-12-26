@@ -7,13 +7,13 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "Reactant"
 repo = "https://github.com/EnzymeAD/Reactant.jl.git"
-reactant_commit = "3a8750853ef6adb5b3834350ef438046e885e418"
-version = v"0.0.266"
+reactant_commit = "4f5836a9c708690eb9fad4081721aabb6bcad4d7"
+version = v"0.0.468"
 
 sources = [
    GitSource(repo, reactant_commit),
    FileSource("https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.7%2B6/OpenJDK21U-jdk_x64_alpine-linux_hotspot_21.0.7_6.tar.gz", "79ecc4b213d21ae5c389bea13c6ed23ca4804a45b7b076983356c28105580013"),
-   FileSource("https://github.com/JuliaBinaryWrappers/Bazel_jll.jl/releases/download/Bazel-v7.7.0%2B0/Bazel.v7.7.0.x86_64-linux-musl-cxx11.tar.gz", "3ec8875de9a99ffdb239b6b4cde3239f58e5fadcbc261da0173769f42420a43d")
+   FileSource("https://github.com/JuliaBinaryWrappers/Bazel_jll.jl/releases/download/Bazel-v8.8.2%2B0/Bazel.v8.8.2.x86_64-linux-musl-cxx11.tar.gz", "670999488ae601efec03fb0e05da9d8e57ee2963b7c55c40e1b0286d3a0dd2f5")
 ]
 
 # When we run CI in Enzyme-JAX repository we need to be able to change the commit to check out.
@@ -31,8 +31,8 @@ if [[ "${bb_full_target}" == *gpu+cuda* ]]; then
     fi
 fi
 
-export JAVA_HOME="${PWD}/jdk-21.0.7+6"
-export BAZEL="${PWD}/bin/bazel"
+export JAVA_HOME="${WORKSPACE}/srcdir/jdk-21.0.7+6"
+export BAZEL="${WORKSPACE}/srcdir/bin/bazel"
 
 cd Reactant.jl/deps/ReactantExtra
 
@@ -54,17 +54,26 @@ if [[ "${bb_full_target}" == *gpu+rocm* ]]; then
 
     export ROCM_PATH=$WORKSPACE/srcdir
 
-    mv $ROCM_PATH/lib/libhiprtc-builtins.so.7.1.25442-19ae9ff849 $ROCM_PATH/lib/libhiprtc-builtins.so.7.1.25442
-    rm $ROCM_PATH/lib/libhiprtc-builtins.so.7
-    ln -s $ROCM_PATH/lib/libhiprtc-builtins.so.7.1.25442 $ROCM_PATH/lib/libhiprtc-builtins.so.7
-    mv $ROCM_PATH/lib/libhiprtc.so.7.1.25442-19ae9ff849 $ROCM_PATH/lib/libhiprtc.so.7.1.25442
-    rm $ROCM_PATH/lib/libhiprtc.so.7
-    ln -s $ROCM_PATH/lib/libhiprtc.so.7.1.25442 $ROCM_PATH/lib/libhiprtc.so.7
-    mv $ROCM_PATH/lib/libamdhip64.so.7.1.25442-19ae9ff849 $ROCM_PATH/lib/libamdhip64.so.7.1.25442
-    rm $ROCM_PATH/lib/libamdhip64.so.7
-    ln -s $ROCM_PATH/lib/libamdhip64.so.7.1.25442 $ROCM_PATH/lib/libamdhip64.so.7
+    # ROCm does not seem to get on well with ccache
+    # https://github.com/ROCm/TheRock/blob/main/docs/development/windows_support.md#lld-link-error-duplicate-symbol
+    export USE_CCACHE=false
 
-    ln -s $ROCM_PATH/lib/llvm/amdgcn $ROCM_PATH/amdgcn
+    # Drop the build suffix TheRock puts after the version (`.so.7.15.26333-0000000`).
+    for lib in libhiprtc-builtins libhiprtc libamdhip64; do
+        for versioned in $ROCM_PATH/lib/${lib}.so.*-*; do
+            mv ${versioned} ${versioned%-*}
+            ln -sf ${versioned%-*} $ROCM_PATH/lib/${lib}.so.7
+        done
+    done
+    ROCM_CLANG_VERSION=$(ls $ROCM_PATH/lib/llvm/lib/clang)
+    # Enzyme-JAX's patch to XLA's ROCm crosstool hardcodes the clang resource
+    # directory as lib/llvm/lib/clang/22/include, so alias that version to this
+    # toolchain's clang and spell hipcc's include paths through the alias.
+    XLA_CLANG_VERSION=22
+    if [[ "${ROCM_CLANG_VERSION}" != "${XLA_CLANG_VERSION}" ]]; then
+        ln -s ${ROCM_CLANG_VERSION} $ROCM_PATH/lib/llvm/lib/clang/${XLA_CLANG_VERSION}
+    fi
+
     mv $ROCM_PATH/bin/hipcc{,.real}
     mv $ROCM_PATH/lib/llvm/bin/llvm-link{,.real}
     mv $ROCM_PATH/lib/llvm/bin/opt{,.real}
@@ -74,10 +83,31 @@ if [[ "${bb_full_target}" == *gpu+rocm* ]]; then
     echo "LD_LIBRARY_PATH=\\\"$LD_LIBRARY_PATH\\\" $ROCM_PATH/lib/llvm/bin/opt.real \$@" >> $ROCM_PATH/lib/llvm/bin/opt
     chmod +x $ROCM_PATH/lib/llvm/bin/opt
     chmod +x $ROCM_PATH/lib/llvm/bin/llvm-link
+    sed -i -e "s,vrun ,PRE_FLAGS+=( -L$ROCM_PATH/lib ); vrun ,g" `which clang`
+    sed -i -e "s,vrun ,PRE_FLAGS+=( -L$ROCM_PATH/lib ); vrun ,g" `which clang++`
     cp `which clang` $ROCM_PATH/bin/hipcc
     sed -i "s,/opt/x86_64-linux-musl/bin/clang,$ROCM_PATH/bin/hipcc.real,g" $ROCM_PATH/bin/hipcc
-    sed -i -e "s,PRE_FLAGS+=( -nostdinc++ ),PRE_FLAGS+=( -nostdinc++ -isystem/workspace/bazel_root/097636303b1142f44508c1d8e3494e4b/external/local_config_rocm/rocm/rocm_dist/lib/llvm/lib/clang/22/include/cuda_wrappers -isystem/workspace/bazel_root/097636303b1142f44508c1d8e3494e4b/external/local_config_rocm/rocm/rocm_dist/lib/llvm/lib/clang/22/include),g" $ROCM_PATH/bin/hipcc
+    sed -i -e "s,PRE_FLAGS+=( -nostdinc++,PRE_FLAGS+=( -fuse-cuid=random -nostdinc++ -isystem/workspace/bazel_root/097636303b1142f44508c1d8e3494e4b/external/local_config_rocm/rocm/rocm_dist/lib/llvm/lib/clang/${ROCM_CLANG_VERSION}/include/cuda_wrappers -isystem/workspace/bazel_root/097636303b1142f44508c1d8e3494e4b/external/local_config_rocm/rocm/rocm_dist/lib/llvm/lib/clang/${ROCM_CLANG_VERSION}/include,g" $ROCM_PATH/bin/hipcc
     sed -i -e "s,export LD_LIBRARY_PATH,POST_FLAGS+=( --rocm-path=$ROCM_PATH -B $ROCM_PATH/lib/llvm/bin); export LD_LIBRARY_PATH,g" $ROCM_PATH/bin/hipcc
+    sed -i -e "s,export LD_LIBRARY_PATH,export TMPDIR=/workspace/srcdir/Reactant.jl/deps/ReactantExtra/.tmp; export LD_LIBRARY_PATH,g" $ROCM_PATH/bin/hipcc
+    sed -i -e "s,export LD_LIBRARY_PATH,export TMPDIR=/workspace/srcdir/Reactant.jl/deps/ReactantExtra/.tmp; export LD_LIBRARY_PATH,g" /opt/bin/x86_64-linux-musl-cxx11/x86_64-linux-musl-clang
+
+    # fixes "call to __host__ function from __device__ function" error on C++ type_traits header when compiling CUDA code with hipcc
+    echo "#ifndef __CLANG_CUDA_WRAPPERS_TYPE_TRAITS
+    #define __CLANG_CUDA_WRAPPERS_TYPE_TRAITS
+    #pragma clang force_cuda_host_device begin
+    #include_next <type_traits>
+    #pragma clang force_cuda_host_device end
+    #endif // __CLANG_CUDA_WRAPPERS_TYPE_TRAITS
+    " > /workspace/srcdir/lib/llvm/lib/clang/${ROCM_CLANG_VERSION}/include/cuda_wrappers/type_traits
+
+    echo "#ifndef __CLANG_CUDA_WRAPPERS_BITS_MOVE_H
+    #define __CLANG_CUDA_WRAPPERS_BITS_MOVE_H
+    #pragma clang force_cuda_host_device begin
+    #include_next <bits/move.h>
+    #pragma clang force_cuda_host_device end
+    #endif // __CLANG_CUDA_WRAPPERS_BITS_MOVE_H
+    " > /workspace/srcdir/lib/llvm/lib/clang/${ROCM_CLANG_VERSION}/include/cuda_wrappers/bits/move.h
 fi
 
 mkdir -p .local/bin
@@ -93,7 +123,6 @@ mkdir .tmp
 export TMPDIR=`pwd`/.tmp
 export TMP=$TMPDIR
 export TEMP=$TMPDIR
-export BAZEL_CXXOPTS="-std=c++17"
 BAZEL_FLAGS=()
 BAZEL_BUILD_FLAGS=(-c $MODE)
 
@@ -104,6 +133,10 @@ BAZEL_FLAGS+=(--server_javabase=$JAVA_HOME)
 
 BAZEL_BUILD_FLAGS+=(--jobs ${nproc})
 
+if [[ "${USE_GCPCACHE}" == "true" ]]; then
+	BAZEL_BUILD_FLAGS+=(--config=jll_cache_push)
+fi
+
 # Use ccache to speedup re-builds
 BAZEL_BUILD_FLAGS+=(--action_env=USE_CCACHE=${USE_CCACHE} --action_env=CCACHE_DIR=${CCACHE_DIR})
 BAZEL_BUILD_FLAGS+=(--action_env=CCACHE_NOHASHDIR=yes)
@@ -112,8 +145,8 @@ BAZEL_BUILD_FLAGS+=(--action_env=CCACHE_NOHASHDIR=yes)
 # BAZEL_BUILD_FLAGS+=(--action_env=SUPER_VERBOSE=true)
 
 BAZEL_BUILD_FLAGS+=(--verbose_failures)
-BAZEL_BUILD_FLAGS+=(--cxxopt=-std=c++17 --host_cxxopt=-std=c++17)
 BAZEL_BUILD_FLAGS+=(--cxxopt=-DTCP_USER_TIMEOUT=0)
+BAZEL_BUILD_FLAGS+=(--cxxopt=-D__STDC_FORMAT_MACROS)
 BAZEL_BUILD_FLAGS+=(--check_visibility=false)
 BAZEL_BUILD_FLAGS+=(--build_tag_filters=-jlrule)
 BAZEL_BUILD_FLAGS+=(--experimental_cc_shared_library)
@@ -135,18 +168,16 @@ BAZEL_BUILD_FLAGS+=(--verbose_failures)
 
 BAZEL_BUILD_FLAGS+=(--action_env=TMP=$TMPDIR --action_env=TEMP=$TMPDIR --action_env=TMPDIR=$TMPDIR --sandbox_tmpfs_path=$TMPDIR)
 BAZEL_BUILD_FLAGS+=(--host_action_env=TMP=$TMPDIR --host_action_env=TEMP=$TMPDIR --host_action_env=TMPDIR=$TMPDIR)
+# Bazel 8 always uses platform-based C++ toolchain resolution (--crosstool_top
+# and --host_crosstool_top are ignored). Use //:ygg_host_linux_x86_64 (:bb_host)
+# from Reactant.jl's deps/ReactantExtra/BUILD for the BinaryBuilder musl host.
 BAZEL_BUILD_FLAGS+=(--host_cpu=k8)
-BAZEL_BUILD_FLAGS+=(--host_platform=//:linux_x86_64)
-BAZEL_BUILD_FLAGS+=(--host_crosstool_top=@//:ygg_host_toolchain_suite)
+BAZEL_BUILD_FLAGS+=(--host_platform=//:ygg_host_linux_x86_64)
+BAZEL_BUILD_FLAGS+=(--extra_execution_platforms=//:ygg_host_linux_x86_64)
+YGG_TARGET_TOOLCHAIN=""
 
 # `using_clang` comes from Enzyme-JAX, to handle clang-specific options.
 BAZEL_BUILD_FLAGS+=(--define=using_clang=true)
-
-if [[ "${bb_full_target}" == *gpu+none* ]]; then
-    BAZEL_BUILD_FLAGS+=(--crosstool_top=@//:ygg_cross_compile_toolchain_suite)
-fi
-
-# BAZEL_BUILD_FLAGS+=(--extra_execution_platforms=@xla//tools/toolchains/cross_compile/config:linux_x86_64)
 
 if [[ "${target}" == x86_64-apple-darwin* ]]; then
    BAZEL_CPU=darwin
@@ -162,10 +193,8 @@ elif [[ "${target}" == aarch64-mingw32* ]]; then
    BAZEL_CPU=arm64_windows
 fi
 
-echo "register_toolchains(\\"//:cc_toolchain_for_ygg_host\\")" >> WORKSPACE
-
 if [[ "${target}" == *-darwin* ]]; then
-	BAZEL_BUILD_FLAGS+=(--config=macos)
+    BAZEL_BUILD_FLAGS+=(--config=macos)
     BAZEL_BUILD_FLAGS+=(--define=gcc_linux_x86_32_1=false)
     BAZEL_BUILD_FLAGS+=(--define=gcc_linux_x86_64_1=false)
     BAZEL_BUILD_FLAGS+=(--define=gcc_linux_x86_64_2=false)
@@ -186,11 +215,11 @@ if [[ "${target}" == *-darwin* ]]; then
     if [[ "${target}" == x86_64* ]]; then
         BAZEL_BUILD_FLAGS+=(--platforms=@//:darwin_x86_64)
         BAZEL_BUILD_FLAGS+=(--cpu=${BAZEL_CPU})
-        echo "register_toolchains(\\"//:cc_toolchain_for_ygg_darwin_x86\\")" >> WORKSPACE
+        YGG_TARGET_TOOLCHAIN="//:cc_toolchain_for_ygg_darwin_x86"
     elif [[ "${target}" == aarch64-* ]]; then
         BAZEL_BUILD_FLAGS+=(--platforms=@//:darwin_arm64)
         BAZEL_BUILD_FLAGS+=(--cpu=${BAZEL_CPU})
-        echo "register_toolchains(\\"//:cc_toolchain_for_ygg_darwin_arm64\\")" >> WORKSPACE
+        YGG_TARGET_TOOLCHAIN="//:cc_toolchain_for_ygg_darwin_arm64"
     fi
     BAZEL_BUILD_FLAGS+=(--linkopt=-twolevel_namespace)
     BAZEL_BUILD_FLAGS+=(--define=clang_macos_x86_64=true)
@@ -202,6 +231,10 @@ if [[ "${target}" == *-darwin* ]]; then
     BAZEL_BUILD_FLAGS+=(--test_env=MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET})
     BAZEL_BUILD_FLAGS+=(--incompatible_remove_legacy_whole_archive)
     BAZEL_BUILD_FLAGS+=(--nolegacy_whole_archive)
+    # Tag compile flags with the SDK version so the remote cache never serves
+    # objects compiled against an older sysroot's libc++ (e.g. SDK 12.3 lacking
+    # std::source_location).
+    BAZEL_BUILD_FLAGS+=(--copt=-DREACTANT_MACOS_SDK=1400)
 fi
 
 if [[ "${target}" == *-mingw* ]]; then
@@ -211,14 +244,17 @@ if [[ "${target}" == *-mingw* ]]; then
     BAZEL_BUILD_FLAGS+=(--copt=-DPTHREADPOOL_USE_PTHREADS=1)
     BAZEL_BUILD_FLAGS+=(--copt=-DWIN32_LEAN_AND_MEAN)
     BAZEL_BUILD_FLAGS+=(--copt=-DNOGDI)
+    # mingw version is too old for bcrypt.h to contain this defn
+    BAZEL_BUILD_FLAGS+=(--copt="-DBCRYPT_RSA_ALG_HANDLE=((BCRYPT_ALG_HANDLE)0x000000e1)")
+    BAZEL_BUILD_FLAGS+=(--copt="-DBCRYPT_MD5_ALG_HANDLE=((BCRYPT_ALG_HANDLE)0x00000021)")
     if [[ "${target}" == x86_64* ]]; then
         BAZEL_BUILD_FLAGS+=(--platforms=@//:win_x86_64)
         BAZEL_BUILD_FLAGS+=(--cpu=${BAZEL_CPU})
-        echo "register_toolchains(\\"//:cc_toolchain_for_ygg_win_x86\\")" >> WORKSPACE
+        YGG_TARGET_TOOLCHAIN="//:cc_toolchain_for_ygg_win_x86"
     elif [[ "${target}" == aarch64-* ]]; then
         BAZEL_BUILD_FLAGS+=(--platforms=@//:win_arm64)
         BAZEL_BUILD_FLAGS+=(--cpu=${BAZEL_CPU})
-        echo "register_toolchains(\\"//:cc_toolchain_for_ygg_win_arm64\\")" >> WORKSPACE
+        YGG_TARGET_TOOLCHAIN="//:cc_toolchain_for_ygg_win_arm64"
     fi
 fi
 
@@ -233,29 +269,42 @@ if [[ "${target}" == *-linux-* ]]; then
 
     if [[ "${target}" == x86_64-* ]]; then
         BAZEL_BUILD_FLAGS+=(--platforms=@//:linux_x86_64)
-        echo "register_toolchains(\\"//:cc_toolchain_for_ygg_x86\\")" >> WORKSPACE
+        if [[ "${bb_full_target}" == *gpu+cuda* ]]; then
+            YGG_TARGET_TOOLCHAIN="//:cc_toolchain_for_ygg_cuda_x86"
+        elif [[ "${bb_full_target}" == *gpu+rocm* ]]; then
+            YGG_TARGET_TOOLCHAIN="//:cc_toolchain_for_ygg_rocm_x86"
+        else
+            YGG_TARGET_TOOLCHAIN="//:cc_toolchain_for_ygg_x86"
+        fi
     elif [[ "${target}" == aarch64-* ]]; then
         BAZEL_BUILD_FLAGS+=(--platforms=@//:linux_aarch64)
         BAZEL_BUILD_FLAGS+=(--cpu=${BAZEL_CPU})
         BAZEL_BUILD_FLAGS+=(--@xla//xla/tsl/framework/contraction:disable_onednn_contraction_kernel=True)
-        echo "register_toolchains(\\"//:cc_toolchain_for_ygg_aarch64\\")" >> WORKSPACE
+        if [[ "${bb_full_target}" == *gpu+cuda* ]]; then
+            YGG_TARGET_TOOLCHAIN="//:cc_toolchain_for_ygg_cuda_aarch64"
+        else
+            YGG_TARGET_TOOLCHAIN="//:cc_toolchain_for_ygg_aarch64"
+        fi
     fi
 fi
 
 if [[ "${target}" == aarch64-* ]]; then
-    BAZEL_BUILD_FLAGS+=(--copt=-D__ARM_FEATURE_AES=1)
-    BAZEL_BUILD_FLAGS+=(--copt=-D__ARM_NEON=1)
-    BAZEL_BUILD_FLAGS+=(--copt=-D__ARM_FEATURE_SHA2=1)
+    BAZEL_BUILD_FLAGS+=(--copt=-march=armv8+aes+sha2)
     BAZEL_BUILD_FLAGS+=(--copt=-DDNNL_ARCH_GENERIC=1)
     BAZEL_BUILD_FLAGS+=(--define=@xla//build_with_mkl_aarch64=true)
+    # ynnpack's FP8 kernels are compiled with -march=...+fp8+fp8dot4 and use
+    # the ARM FP8 ACLE (mfloat8 types, __arm_fpm_init), which GCC only has
+    # from 15 on; our toolchain is older, so leave those kernels out.
+    BAZEL_BUILD_FLAGS+=(--define=ynn_enable_arm64_neonfp8=false)
+    BAZEL_BUILD_FLAGS+=(--define=ynn_enable_arm64_neonfp8dot4=false)
 fi
 
 if [[ "${bb_full_target}" == *gpu+cuda* ]]; then
     BAZEL_BUILD_FLAGS+=(--repo_env=HERMETIC_CUDA_VERSION="${HERMETIC_CUDA_VERSION}")
     if [[ "${HERMETIC_CUDA_VERSION}" == *13.* ]]; then
-    	BAZEL_BUILD_FLAGS+=(--config=cuda13)
+        BAZEL_BUILD_FLAGS+=(--config=cuda13)
     else
-    	BAZEL_BUILD_FLAGS+=(--config=cuda12)
+        BAZEL_BUILD_FLAGS+=(--config=cuda12)
     fi
 
     if [[ "${target}" != x86_64-linux-gnu ]]; then
@@ -291,26 +340,35 @@ if [[ "${bb_full_target}" == *gpu+rocm* ]]; then
 
         BAZEL_BUILD_FLAGS+=(
             --linkopt="-L${prefix}/libcxx/lib"
-	)
+        )
     else
         BAZEL_BUILD_FLAGS+=(
             --linkopt="-stdlib=libstdc++"
-	)
+        )
     fi
 
     BAZEL_BUILD_FLAGS+=(--copt=-stdlib=libstdc++)
+    BAZEL_BUILD_FLAGS+=(--copt=-fuse-cuid=random)
 
     BAZEL_BUILD_FLAGS+=(
-		--action_env=ROCM_PATH=$ROCM_PATH
-		--repo_env=ROCM_PATH=$ROCM_PATH
+        --action_env=ROCM_PATH=$ROCM_PATH
+        --repo_env=ROCM_PATH=$ROCM_PATH
 
-		# anything before 942 hits a 128-bit error
-		--action_env=TF_ROCM_AMDGPU_TARGETS="gfx942,gfx1030,gfx1100,gfx1200,gfx1201"
+        # hipcc_configure (rules_ml_toolchain) assembles the environment it
+        # re-exports to compile actions from these variables; point them at
+        # the TheRock dist prepared above so hipcc finds its clang and the
+        # device bitcode, and so the toolchain's env_entry values are the
+        # real paths rather than empty.
+        --repo_env=HIP_CLANG_PATH=$ROCM_PATH/lib/llvm/bin
+        --repo_env=DEVICE_LIB_PATH=$ROCM_PATH/amdgcn/bitcode
 
-                --linkopt="-L$ROCM_PATH/lib/rocm_sysdeps/lib"
+        # anything before 942 hits a 128-bit error
+        --action_env=TF_ROCM_AMDGPU_TARGETS="gfx942,gfx1030,gfx1100,gfx1200,gfx1201"
 
-	    --action_env=CLANG_COMPILER_PATH=$(which clang)
-	    --define=using_clang=true
+        --linkopt="-L$ROCM_PATH/lib/rocm_sysdeps/lib"
+
+        --action_env=CLANG_COMPILER_PATH=$(which clang)
+        --define=using_clang=true
     )
 fi
 
@@ -329,23 +387,55 @@ if [[ "${target}" == i686-* ]]; then
     BAZEL_BUILD_FLAGS+=(--define=build_with_mkl=false --define=enable_mkl=false)
 fi
 
+# Append BinaryBuilder target and host --extra_toolchains AFTER --config=cuda*/rocm
+# because Bazel reverses --extra_toolchains (last flag takes highest precedence).
+if [[ -n "${YGG_TARGET_TOOLCHAIN}" ]]; then
+    BAZEL_BUILD_FLAGS+=(--extra_toolchains=${YGG_TARGET_TOOLCHAIN})
+fi
+BAZEL_BUILD_FLAGS+=(--extra_toolchains=//:cc_toolchain_for_ygg_host)
+
 sed -i -e "s/BB_TARGET/${bb_target}/g" \
        -e "s/BB_FULL_TARGET/${bb_full_target}/g" \
        -e "s/GCC_VERSION/${GCC_VERSION}/g" \
        -e "s/BAZEL_CPU/${BAZEL_CPU}/g" \
        BUILD
 
-export HERMETIC_PYTHON_VERSION=3.12
+# Host tools built during the build (mlir-tblgen, mlir-linalg-ods-yaml-gen, ...)
+# are compiled against the libstdc++ headers of the host GCC, but run against
+# the first libstdc++ the loader finds, an older one that lacks symbols those
+# headers use (`std::__throw_bad_array_new_length`). Put the host GCC's own
+# libstdc++ first, as Yggdrasil's Enzyme recipe does for enzyme-tblgen. Actions
+# that run a host tool for the target configuration (`run_binary`, genrules)
+# take `--action_env`, those in the exec configuration `--host_action_env`.
+HOST_LD_LIBRARY_PATH="/opt/x86_64-linux-musl/x86_64-linux-musl/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+BAZEL_BUILD_FLAGS+=(--action_env=LD_LIBRARY_PATH=${HOST_LD_LIBRARY_PATH})
+BAZEL_BUILD_FLAGS+=(--host_action_env=LD_LIBRARY_PATH=${HOST_LD_LIBRARY_PATH})
+# Actions that clear the environment via `exec env -` (e.g. CcEmbedData running
+# `filewrapper`) drop `LD_LIBRARY_PATH`, so also bake the host libstdc++ path
+# into host tool RPATHs.
+BAZEL_BUILD_FLAGS+=(--host_linkopt=-Wl,-rpath,/opt/x86_64-linux-musl/x86_64-linux-musl/lib64)
 
-rm -f /workspace/srcdir/lib/libamd_comgr.so*
+export HERMETIC_PYTHON_VERSION=3.12
 
 $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]}
 
 sed -i "s/^cc_library(/cc_library(linkstatic=True,/g" /workspace/bazel_root/*/external/llvm-raw/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
 sed -i "s/name = \\"protoc\\"/name = \\"protoc\\", features=[\\"fully_static_link\\"]/g" /workspace/bazel_root/*/external/com_google_protobuf/BUILD.bazel
+if [[ "${target}" == *-darwin* ]]; then
+    # macOS SDK 14.0 (Xcode 15 / libc++ 16) allocates on the constexpr heap in
+    # std::string(), so protobuf's C++20 constinit probe passes for a temporary
+    # but fails on `constinit fixed_address_empty_string{}`. Fall back to
+    # GlobalEmptyStringDynamicInit, matching upstream protobuf.
+    sed -i "s/GlobalEmptyStringConstexpr::HasConstexprDefaultConstructor(0)/false/g" \
+        /workspace/bazel_root/*/external/com_google_protobuf/src/google/protobuf/port.h
+fi
+
+LIBREACTANTEXTRA_TARGET=@enzyme_ad//src/enzyme_ad/jax/ReactantExtra:libReactantExtra.so
+LIBREACTANTEXTRA=$($BAZEL ${BAZEL_FLAGS[@]} cquery ${BAZEL_BUILD_FLAGS[@]} --output=files ${LIBREACTANTEXTRA_TARGET})
+echo "${LIBREACTANTEXTRA_TARGET} is built at ${LIBREACTANTEXTRA}"
 
 if [[ "${target}" == *-darwin* ]]; then
-    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} :libReactantExtra.so || echo stage1
+    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} ${LIBREACTANTEXTRA_TARGET} || echo stage1
     if [[ "${target}" == aarch64-* ]]; then
         # The host compiler is called at some point, but the GCC installation
         # dir is wrong in the compiler wrapper because it takes the GCC version from
@@ -359,69 +449,76 @@ if [[ "${target}" == *-darwin* ]]; then
     # build system insists on linking with `-whole_archive` also on macOS.  Until we figure
     # out how to make it stop doing this we have to manually do this.  Any other error
     # before the final linking stage is unexpected and will have to be dealt with.
-    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} :libReactantExtra.so || echo "Bazel build failed, proceed to manual linking, check if there are are non-linking errors"
+    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} ${LIBREACTANTEXTRA_TARGET} || echo "Bazel build failed, proceed to manual linking, check if there are are non-linking errors"
 
     # Manually remove `whole-archive` directive for the linker
     sed -i.bak1 -e "/whole-archive/d" \
                 -e "/gc-sections/d" \
-                bazel-bin/libReactantExtra.so-2.params
+                ${LIBREACTANTEXTRA}-0.params
 
-    cc @bazel-bin/libReactantExtra.so-2.params
+    cc @${LIBREACTANTEXTRA}-0.params
 elif [[ "${target}" == *mingw32* ]]; then
-    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} :libReactantExtra.so || echo stage1
-    sed -i.bak1 -e "s/PTHREADPOOL_WEAK//g" /workspace/bazel_root/*/external/pthreadpool/src/portable-api.c
-    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} :libReactantExtra.so || echo stage2
+    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} ${LIBREACTANTEXTRA_TARGET} || echo stage1
     sed -i.bak1 -e "/start-lib/d" \
                 -e "/end-lib/d" \
-                bazel-bin/libReactantExtra.so-2.params
+                ${LIBREACTANTEXTRA}-0.params
 
     sed -i.bak1 -e "s/^ws2_32.lib/-lws2_32/g" \
                 -e "s/^ntdll.lib/-lntdll/g" \
-                bazel-bin/libReactantExtra.so-2.params
+                -e "s/^winhttp.lib/-lwinhttp/g" \
+                -e "/crypt32.lib/d" \
+                ${LIBREACTANTEXTRA}-0.params
 
-    echo "-lole32" >> bazel-bin/libReactantExtra.so-2.params
-    echo "-lshlwapi" >> bazel-bin/libReactantExtra.so-2.params
-    echo "-lshell32" >> bazel-bin/libReactantExtra.so-2.params
-    echo "-lshdocvw" >> bazel-bin/libReactantExtra.so-2.params
-    echo "-lshcore" >> bazel-bin/libReactantExtra.so-2.params
-    echo "-lcrypt32" >> bazel-bin/libReactantExtra.so-2.params
-    echo "-lbcrypt" >> bazel-bin/libReactantExtra.so-2.params
-    echo "-lmsvcrt" >> bazel-bin/libReactantExtra.so-2.params
-    echo "-luuid" >> bazel-bin/libReactantExtra.so-2.params
+    echo "-lole32" >> ${LIBREACTANTEXTRA}-0.params
+    echo "-loleaut32" >> ${LIBREACTANTEXTRA}-0.params
+    echo "-lshlwapi" >> ${LIBREACTANTEXTRA}-0.params
+    echo "-lshell32" >> ${LIBREACTANTEXTRA}-0.params
+    echo "-lshdocvw" >> ${LIBREACTANTEXTRA}-0.params
+    echo "-lshcore" >> ${LIBREACTANTEXTRA}-0.params
+    echo "-lcrypt32" >> ${LIBREACTANTEXTRA}-0.params
+    echo "-lbcrypt" >> ${LIBREACTANTEXTRA}-0.params
+    echo "-lsecur32" >> ${LIBREACTANTEXTRA}-0.params
+    echo "-lmsvcrt" >> ${LIBREACTANTEXTRA}-0.params
+    echo "-luuid" >> ${LIBREACTANTEXTRA}-0.params
 
 
-    clang @bazel-bin/libReactantExtra.so-2.params
+    clang @${LIBREACTANTEXTRA}-0.params
 elif [[ "${target}" == aarch64-* ]] && [[ "${HERMETIC_CUDA_VERSION}" == *13.* ]]; then
-    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} :libReactantExtra.so || echo stage1
+    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} ${LIBREACTANTEXTRA_TARGET} || echo stage1
 
     cd ${WORKSPACE}/srcdir
     tar xf libnvvm*.tar.xz
     cd -
 
     cp /workspace/srcdir/libnvvm-linux-x86_64-*/nvvm/bin/cicc /workspace/bazel_root/*/external/cuda_nvvm/nvvm/bin/cicc
-    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} :libReactantExtra.so
+    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} ${LIBREACTANTEXTRA_TARGET}
 elif [[ "${target}" == aarch64-* ]] && [[ "${HERMETIC_CUDA_VERSION}" == *12.* ]]; then
-    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} :libReactantExtra.so || echo stage1
+    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} ${LIBREACTANTEXTRA_TARGET} || echo stage1
     cp /workspace/srcdir/cuda_nvcc-linux-sbsa*-archive/lib/*.a /workspace/bazel_root/*/external/cuda_nvcc/lib/
-    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} :libReactantExtra.so
+    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} ${LIBREACTANTEXTRA_TARGET}
 else
-    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} :libReactantExtra.so
+    $BAZEL ${BAZEL_FLAGS[@]} build ${BAZEL_BUILD_FLAGS[@]} ${LIBREACTANTEXTRA_TARGET}
 fi
 
-rm -f bazel-bin/libReactantExtraLib*
-rm -f bazel-bin/libReactant*params
+rm -f $(dirname ${LIBREACTANTEXTRA})/libReactantExtraLib*
+rm -f $(dirname ${LIBREACTANTEXTRA})/libReactant*params
 mkdir -p ${libdir}
 
 if [[ "${bb_full_target}" == *gpu+cuda* ]]; then
     rm -rf bazel-bin/_solib_local/*stub*/*so*
     cp -v bazel-bin/_solib_local/*/*so* ${libdir}
-    cp -v bazel-ReactantExtra/external/nvidia_nvshmem/lib/libnvshmem_device.bc ${libdir}
-    find bazel-bin
-    find ${libdir}
+
+    # cuDNN dlopens `libcudnn_engines_tensor_ir` itself, so it isn't linked and doesn't
+    # end up in `_solib_local`: copy it next to the other cuDNN libraries when cuDNN is
+    # dynamically linked. See https://github.com/google-ml-infra/rules_ml_toolchain/pull/292
+    TENSOR_IR=(/workspace/bazel_root/*/external/cuda_cudnn/lib/libcudnn_engines_tensor_ir.so.9)
+    if [ -f "${libdir}/libcudnn_graph.so.9" ] && [ -f "${TENSOR_IR[0]}" ]; then
+        cp -vL "${TENSOR_IR[0]}" ${libdir}
+    fi
 
     # if [[ "${target}" == x86_64-linux-gnu ]] || [[ "${HERMETIC_CUDA_VERSION}" == *13.* ]]; then
     if [[ "${target}" == x86_64-linux-gnu ]]; then
-        NVCC_DIR=(bazel-bin/libReactantExtra.so.runfiles/cuda_nvcc)
+        NVCC_DIR=(${LIBREACTANTEXTRA}.runfiles/cuda_nvcc)
     else
         NVCC_DIR=(/workspace/srcdir/cuda_nvcc-linux-sbsa*-archive)
     fi
@@ -429,7 +526,7 @@ if [[ "${bb_full_target}" == *gpu+cuda* ]]; then
     if [ -f "${NVCC_DIR[@]}/nvvm/libdevice/libdevice.10.bc" ]; then
         install -Dvm 644 "${NVCC_DIR[@]}/nvvm/libdevice/libdevice.10.bc" -t "${libdir}/cuda/nvvm/libdevice"
     else
-        install -Dvm 644 bazel-bin/libReactantExtra.so.runfiles/cuda_nvvm/nvvm/libdevice/libdevice.10.bc -t "${libdir}/cuda/nvvm/libdevice"
+        install -Dvm 644 ${LIBREACTANTEXTRA}.runfiles/cuda_nvvm/nvvm/libdevice/libdevice.10.bc -t "${libdir}/cuda/nvvm/libdevice"
     fi
 
     install -Dvm 755 "${NVCC_DIR[@]}/bin/ptxas" -t "${libdir}/cuda/bin"
@@ -437,7 +534,7 @@ if [[ "${bb_full_target}" == *gpu+cuda* ]]; then
 
     # Simplify ridiculously long rpath of `libReactantExtra.so`,
     # we moved all deps in `${libdir}` anyway.
-    patchelf --set-rpath '$ORIGIN' bazel-bin/libReactantExtra.so
+    patchelf --set-rpath '$ORIGIN' ${LIBREACTANTEXTRA}
 
 fi
 
@@ -450,7 +547,7 @@ if [[ "${bb_full_target}" == *gpu+rocm* ]]; then
     install -Dvm 755 \
         $ROCM_PATH/lib/rocm_sysdeps/lib/librocm_sysdeps_dw.so* \
         -t ${libdir}/rocm_sysdeps/lib
-    
+
     install -Dvm 755 \
         $ROCM_PATH/lib/rocm_sysdeps/lib/librocm_sysdeps_numa.so* \
         -t ${libdir}/rocm_sysdeps/lib
@@ -482,19 +579,31 @@ if [[ "${bb_full_target}" == *gpu+rocm* ]]; then
     install -Dvm 755 \
         $ROCM_PATH/lib/rocm_sysdeps/lib/librocm_sysdeps_liblzma.so* \
         -t ${libdir}/rocm_sysdeps/lib
-    
+
+    install -Dvm 755 \
+        $ROCM_PATH/lib/rocm_sysdeps/lib/librocm_sysdeps_sqlite3.so* \
+        -t ${libdir}/rocm_sysdeps/lib
+
+    install -Dvm 755 \
+        $ROCM_PATH/lib/libMIOpen.so* \
+        -t ${libdir}
+
+    install -Dvm 755 \
+        $ROCM_PATH/lib/libhsa-runtime64.so* \
+        -t ${libdir}
+
+    install -Dvm 755 \
+        $ROCM_PATH/lib/libhsa-amd-aqlprofile64.so* \
+        -t ${libdir}
+
     install -Dvm 755 \
         $ROCM_PATH/lib/librccl.so* \
         -t ${libdir}
-    
-    install -Dvm 755 \
-        $ROCM_PATH/lib/librocm_smi64.so* \
-        -t ${libdir}
-    
+
     install -Dvm 755 \
         $ROCM_PATH/lib/librocprofiler-register.so* \
         -t ${libdir}
-    
+
    install -Dvm 755 \
         $ROCM_PATH/lib/librocm-core.so* \
         -t ${libdir}
@@ -518,7 +627,7 @@ if [[ "${bb_full_target}" == *gpu+rocm* ]]; then
     install -Dvm 755 \
         $ROCM_PATH/lib/libhiprtc.so* \
         -t ${libdir}
-    
+
     install -Dvm 755 \
         $ROCM_PATH/lib/libhiprtc-builtins.so* \
         -t ${libdir}
@@ -544,15 +653,11 @@ if [[ "${bb_full_target}" == *gpu+rocm* ]]; then
         -t ${libdir}
 
     install -Dvm 755 \
-        $ROCM_PATH/lib/libhipsolver_fortran.so* \
-        -t ${libdir}
-    
-    install -Dvm 755 \
         $ROCM_PATH/lib/libhipsolver.so* \
         -t ${libdir}
 
     install -Dvm 755 \
-        $ROCM_PATH/lib/libamd_comgr_loader.so* \
+        $ROCM_PATH/lib/libamd_comgr.so* \
         -t ${libdir}
 
      install -Dvm 755 \
@@ -589,30 +694,108 @@ if [[ "${bb_full_target}" == *gpu+rocm* ]]; then
 
 
 
-     install -Dvm 755 \
-        $ROCM_PATH/lib/llvm/lib/libLLVM.so*git \
-       -t ${libdir}/llvm/lib
+    # Since ROCm 10.2 libamd_comgr links LLVM/Clang statically and hides them
+    # behind its version script (ROCm/TheRock#3731, ROCm/llvm-project#2389),
+    # so lib/llvm/lib/libLLVM.so and libclang-cpp.so are not bundled: they
+    # would only interpose on the LLVM linked into libReactantExtra.
+    #
+    # libamdhip64 needs rocm_kpack, hipblaslt needs origami, amd_smi needs
+    # the netlink sysdeps, and the HSA runtime loads rocdxg on WSL2. Without
+    # them the artifact only loads with a system ROCm on LD_LIBRARY_PATH
+    # (Reactant.jl#2072).
+    install -Dvm 755 \
+        $ROCM_PATH/lib/librocm_kpack.so* \
+        -t ${libdir}
+
+    install -Dvm 755 \
+        $ROCM_PATH/lib/liborigami.so* \
+        -t ${libdir}
+
+    # ROCm 10.2's hipblaslt loads its kernels through libtensilelite-host,
+    # which in turn needs LLVM's OpenMP runtime from the toolchain's
+    # target-specific lib directory (on its RUNPATH as
+    # $ORIGIN/llvm/lib/x86_64-unknown-linux-gnu).
+    install -Dvm 755 \
+        $ROCM_PATH/lib/libtensilelite-host.so* \
+        -t ${libdir}
+
+    install -Dvm 755 \
+        $ROCM_PATH/lib/llvm/lib/x86_64-unknown-linux-gnu/libomp.so \
+        -t ${libdir}/llvm/lib/x86_64-unknown-linux-gnu
+
+    install -Dvm 755 \
+        $ROCM_PATH/lib/librocdxg.so* \
+        -t ${libdir}
+
+    install -Dvm 755 \
+        $ROCM_PATH/lib/rocm_sysdeps/lib/librocm_sysdeps_mnl.so* \
+        -t ${libdir}/rocm_sysdeps/lib
+
+    install -Dvm 755 \
+        $ROCM_PATH/lib/rocm_sysdeps/lib/librocm_sysdeps_nl_3.so* \
+        -t ${libdir}/rocm_sysdeps/lib
+
+    install -Dvm 755 \
+        $ROCM_PATH/lib/rocm_sysdeps/lib/librocm_sysdeps_nl_genl_3.so* \
+        -t ${libdir}/rocm_sysdeps/lib
 
      install -Dvm 755 \
         $ROCM_PATH/lib/llvm/amdgcn/bitcode/* \
        -t ${libdir}/llvm/amdgcn/bitcode
+    ln -sf llvm/amdgcn ${libdir}/amdgcn
+
+    # `enzymexla-gpu-module-to-binary` (MLIR's ROCDL target) links device
+    # kernels out-of-process via `<toolkit>/llvm/bin/ld.lld` against
+    # `<toolkit>/amdgcn/bitcode/*.bc`. Keep `lld`'s `libLLVM.so.*` in a private
+    # `llvm/lld-lib` directory rather than `llvm/lib` (which is on `RUNPATH` of
+    # `libroctx64` / `libhiprtc-builtins`) so it can never be loaded in-process.
+    install -Dvm 755 \
+        $ROCM_PATH/lib/llvm/bin/lld \
+        ${libdir}/llvm/bin/lld
+    patchelf --set-rpath '$ORIGIN/../lld-lib:$ORIGIN/../../rocm_sysdeps/lib' \
+        ${libdir}/llvm/bin/lld
+    ln -sf lld ${libdir}/llvm/bin/ld.lld
+
+    install -Dvm 755 \
+        $ROCM_PATH/lib/llvm/lib/libLLVM.so.* \
+        -t ${libdir}/llvm/lld-lib
 
     # Simplify ridiculously long rpath of `libReactantExtra.so`,
     # we moved all deps in `${libdir}` anyway.
-    patchelf --set-rpath '$ORIGIN:$ORIGIN/rocm_sysdeps/lib' bazel-bin/libReactantExtra.so
+    patchelf --set-rpath '$ORIGIN:$ORIGIN/rocm_sysdeps/lib' ${LIBREACTANTEXTRA}
+
+    # The artifact has to load without a system ROCm: every library a bundled
+    # library needs must be bundled too, or come from glibc / libstdc++.
+    provided=$( (find ${libdir} -name '*.so*' -printf '%f\n'; \
+                 find ${libdir} -name '*.so*' -type f -exec readelf -d {} + | sed -n 's/.*(SONAME).*\[\(.*\)\].*/\1/p') | sort -u )
+    unbundled=0
+    for lib in $(find ${libdir} -name '*.so*' -type f) ${libdir}/llvm/bin/lld; do
+        for need in $(readelf -d "$lib" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p'); do
+            case "$need" in
+                libc.so.6|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|libgcc_s.so.1|libstdc++.so.6|ld-linux-x86-64.so.2) continue;;
+            esac
+            if ! grep -qxF "$need" <<< "$provided"; then
+                echo "ERROR: ${lib#${libdir}/} needs $need, which is not bundled"
+                unbundled=1
+            fi
+        done
+    done
+    [ $unbundled -eq 0 ]
 
 fi
 
 
-install -Dvm 755 bazel-bin/libReactantExtra.so "${libdir}/libReactantExtra.${dlext}"
+install -Dvm 755 ${LIBREACTANTEXTRA} "${libdir}/libReactantExtra.${dlext}"
 install_license ../../LICENSE
 """
 
 # Compiling LLVM components within XLA requires macOS SDK 10.14
 # and then we use `std::reinterpret_pointer_cast` in ReactantExtra
 # which requires macOS SDK 11.3.
-# Install a newer SDK which supports C++20
-sources, script = require_macos_sdk("12.3", sources, script)
+# Install macOS SDK 14.0 for its C++20-capable libc++ (<coroutine>, fixed
+# std::bind_front in __functional/perfect_forward.h) while keeping 12.3
+# deployment compatibility.
+sources, script = require_macos_sdk("14.0", sources, script; deployment_target="12.3")
 
 
 # determine exactly which tarballs we should build
@@ -664,7 +847,7 @@ augment_platform_block="""
     """
 
 # for gpu in ("none", "cuda", "rocm"), mode in ("opt", "dbg"), platform in platforms
-for gpu in ("none", "cuda", "rocm"), mode in ("opt", "dbg"), cuda_version in ("none", "12.9", "13.0"), rocm_version in ("none", "7.1",), platform in platforms
+for gpu in ("none", "cuda", "rocm"), mode in ("opt", "dbg"), cuda_version in ("none", "12.9", "13.1"), rocm_version in ("none", "10.2",), platform in platforms
 
     augmented_platform = deepcopy(platform)
     augmented_platform["mode"] = mode
@@ -672,29 +855,29 @@ for gpu in ("none", "cuda", "rocm"), mode in ("opt", "dbg"), cuda_version in ("n
 
     gpu_version = "none"
     if gpu == "none"
-	 if cuda_version != "none"
-	     continue
-	 end
-	 if rocm_version != "none"
-	     continue
-	 end
+        if cuda_version != "none"
+            continue
+        end
+        if rocm_version != "none"
+            continue
+        end
     elseif gpu == "rocm"
-	 if cuda_version != "none"
-	     continue
-	 end
-	 if rocm_version == "none"
-	     continue
-	 end
-	gpu_version = rocm_version
+        if cuda_version != "none"
+            continue
+        end
+        if rocm_version == "none"
+            continue
+        end
+        gpu_version = rocm_version
     else
-	 @assert gpu == "cuda"
-	 if cuda_version == "none"
-	     continue
-	 end
-	 if rocm_version != "none"
-	     continue
-	 end
-	gpu_version = cuda_version
+        @assert gpu == "cuda"
+        if cuda_version == "none"
+            continue
+        end
+        if rocm_version != "none"
+            continue
+        end
+        gpu_version = cuda_version
     end
     augmented_platform["gpu_version"] = gpu_version
     dependencies = []
@@ -707,7 +890,10 @@ for gpu in ("none", "cuda", "rocm"), mode in ("opt", "dbg"), cuda_version in ("n
         if gpu != "none"
             continue
         end
-        if !Sys.isapple(platform)
+        if Sys.iswindows(platform)
+            continue
+        end
+        if !Sys.isapple(platform) && arch(platform) == "aarch64"
             continue
         end
     end
@@ -734,7 +920,7 @@ for gpu in ("none", "cuda", "rocm"), mode in ("opt", "dbg"), cuda_version in ("n
 
     # When we're running CI for Enzyme-JAX, only build few platforms
     if !isempty(enzyme_jax_commit)
-        if !((Sys.islinux(platform) && gpu == "cuda") || (Sys.isapple(platform) && mode == "opt") || (Sys.iswindows(platform)))
+        if !(gpu == "rocm" || (Sys.islinux(platform) && gpu == "cuda") || (Sys.isapple(platform) && mode == "opt") || (Sys.iswindows(platform)))
             continue
         end
     end
@@ -752,7 +938,8 @@ for gpu in ("none", "cuda", "rocm"), mode in ("opt", "dbg"), cuda_version in ("n
         "12.6" => "12.6.3",
         "12.8" => "12.8.1",
         "12.9" => "12.9.1",
-        "13.0" => "13.0.1"
+        "13.0" => "13.0.1",
+        "13.1" => "13.1.1"
     )
 
     hermetic_rocm_version_map = Dict(
@@ -762,32 +949,43 @@ for gpu in ("none", "cuda", "rocm"), mode in ("opt", "dbg"), cuda_version in ("n
         "none" => "none",
         "6.4" => "6.4.1",
         "6.5" => "6.5.1",
-        "7.1" => "7.1.0",
+        "10.0" => "10.0.0",
+        "10.2" => "10.2.0",
     )
-
 
     prefix="""
     MODE=$(mode)
     HERMETIC_CUDA_VERSION=$(hermetic_cuda_version_map[cuda_version])
     # Don't use ccache on Yggdrasil, doesn't seem to work.
     USE_CCACHE=$(!BinaryBuilder.is_yggdrasil())
+    USE_GCPCACHE=$(get(ENV, "GITHUB_ACTIONS", "false") == "true" && startswith(get(ENV, "RUNNER_NAME", ""), "jll"))
     ENZYME_JAX_COMMIT=$(enzyme_jax_commit)
     HERMETIC_ROCM_VERSION=$(hermetic_rocm_version_map[rocm_version])
     """
     platform_sources = BinaryBuilder.AbstractSource[sources...]
 
     if arch(platform) == "aarch64" && gpu == "cuda"
-        if hermetic_cuda_version_map[cuda_version] == "13.0.1"
+        if hermetic_cuda_version_map[cuda_version] == "13.1.1"
+            # See https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.1.1.json
+            push!(platform_sources,
+                  FileSource("https://developer.download.nvidia.com/compute/cuda/redist/libnvvm/linux-x86_64/libnvvm-linux-x86_64-13.1.115-archive.tar.xz",
+                             "9038a2bf1237d9decdf99d90c4b43639536c9dbe4b3a40d1e6add5413a02096f"),
+                  )
+            push!(platform_sources,
+                  FileSource("https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/linux-sbsa/cuda_nvcc-linux-sbsa-13.1.115-archive.tar.xz",
+                             "746ffb5d35ebeb13a633f772a435bcb8a1b3b06da9c6aec5f5e709f5aad0e476"),
+                  )
+        elseif hermetic_cuda_version_map[cuda_version] == "13.0.1"
             # See https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.0.0.json
             push!(platform_sources,
-		  FileSource("https://developer.download.nvidia.com/compute/cuda/redist/libnvvm/linux-x86_64/libnvvm-linux-x86_64-13.0.88-archive.tar.xz",
-				"17ef1665b63670887eeba7d908da5669fa8c66bb73b5b4c1367f49929c086353"),
-		  )
-	    push!(platform_sources,
+                  FileSource("https://developer.download.nvidia.com/compute/cuda/redist/libnvvm/linux-x86_64/libnvvm-linux-x86_64-13.0.88-archive.tar.xz",
+                                "17ef1665b63670887eeba7d908da5669fa8c66bb73b5b4c1367f49929c086353"),
+                  )
+            push!(platform_sources,
                   FileSource("https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/linux-sbsa/cuda_nvcc-linux-sbsa-13.0.88-archive.tar.xz",
                                 "01b01e10aa2662ad1b3aeab3317151d7d6d4a650eeade55ded504f6b7fced18e"),
                   )
-	elseif hermetic_cuda_version_map[cuda_version] == "13.0.0"
+        elseif hermetic_cuda_version_map[cuda_version] == "13.0.0"
             # See https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.0.0.json
             push!(platform_sources,
                   FileSource("https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/linux-sbsa/cuda_nvcc-linux-sbsa-13.0.48-archive.tar.xz",
@@ -835,32 +1033,36 @@ for gpu in ("none", "cuda", "rocm"), mode in ("opt", "dbg"), cuda_version in ("n
               BuildDependency(PackageSpec(; name="LLVMLibcxx_jll", version=string(preferred_llvm_version))),
               )
     end
-	if gpu == "rocm"
-		# push!(dependencies, HostBuildDependency(PackageSpec("CMake_jll", v"3.30.2")))
-		push!(dependencies, HostBuildDependency("coreutils_jll"))
-		push!(dependencies, Dependency(PackageSpec(name="CompilerSupportLibraries_jll", uuid="e66e0078-7015-5450-92f7-15fbd957f2ae")))
+        if gpu == "rocm"
+                # push!(dependencies, HostBuildDependency(PackageSpec("CMake_jll", v"3.30.2")))
+                push!(dependencies, HostBuildDependency("coreutils_jll"))
+                push!(dependencies, Dependency(PackageSpec(name="CompilerSupportLibraries_jll", uuid="e66e0078-7015-5450-92f7-15fbd957f2ae")))
 
-		push!(platform_sources,
-		    FileSource("https://repo.anaconda.com/miniconda/Miniconda3-py311_24.3.0-0-Linux-x86_64.sh",
-			       "4da8dde69eca0d9bc31420349a204851bfa2a1c87aeb87fe0c05517797edaac4", "miniconda.sh"))
+                push!(platform_sources,
+                    FileSource("https://repo.anaconda.com/miniconda/Miniconda3-py311_24.3.0-0-Linux-x86_64.sh",
+                               "4da8dde69eca0d9bc31420349a204851bfa2a1c87aeb87fe0c05517797edaac4", "miniconda.sh"))
 
-	      if rocm_version == "6.4"
-	       push!(platform_sources,
-                    FileSource("https://github.com/ROCm/TheRock/releases/download/nightly-tarball/therock-dist-linux-gfx94X-dcgpu-6.4.0rc20250520.tar.gz",
-				"b3d64777a79f33e8d1b50230f26ac769bd77d5bc11bd850ec111933c842914e9")
+              if rocm_version == "6.4"
+               push!(platform_sources,
+                    FileSource("https://therock-nightly-tarball.s3.amazonaws.com/therock-dist-linux-gfx94X-dcgpu-6.4.0rc20250520.tar.gz",
+                                "b3d64777a79f33e8d1b50230f26ac769bd77d5bc11bd850ec111933c842914e9")
                   )
-	       elseif rocm_version == "6.5"
-	       push!(platform_sources,
-                  FileSource("https://github.com/ROCm/TheRock/releases/download/nightly-tarball/therock-dist-linux-gfx94X-dcgpu-6.5.0rc20250610.tar.gz",
-				"113e44dcd7868ffab92193bbcb8653a374494f0c5b393545f08551ea835a1ee5")
+               elseif rocm_version == "6.5"
+               push!(platform_sources,
+                  FileSource("https://therock-nightly-tarball.s3.amazonaws.com/therock-dist-linux-gfx94X-dcgpu-6.5.0rc20250610.tar.gz",
+                                "113e44dcd7868ffab92193bbcb8653a374494f0c5b393545f08551ea835a1ee5")
                   )
-	       elseif rocm_version == "7.1"
-	       push!(platform_sources,
-                  FileSource("https://therock-nightly-tarball.s3.amazonaws.com/therock-dist-linux-gfx120X-all-7.10.0a20251103.tar.gz",
-				"3cffe4ced6ba1defa526cb7b9d3cbad48791842d585eae48e614835355d9fd8b")
+               elseif rocm_version == "10.2"
+               # XLA builds against 10.0.0 (third_party/gpus/rocm/rocm_redist.bzl);
+               # 10.2 is the first release whose libamd_comgr links LLVM statically
+               # instead of pulling in lib/llvm/lib/libLLVM.so next to the LLVM in
+               # libReactantExtra (ROCm/TheRock#3731, ROCm/llvm-project#2389).
+               push!(platform_sources,
+                  FileSource("https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.2.0.tar.gz",
+                                "6ac0b54de1a410b9727c37607c4c2cb6b4795c3db0a9b01393bccc8d8d01e87b")
                   )
-	       end
-	end
+               end
+        end
 
     should_build_platform(triplet(augmented_platform)) || continue
 
@@ -870,17 +1072,17 @@ for gpu in ("none", "cuda", "rocm"), mode in ("opt", "dbg"), cuda_version in ("n
     ]
 
     if gpu == "cuda"
-	libs = String[
+        libs = String[
                 "libnccl",
                 # "libcuda",
-                "libnvshmem_host",
-                "nvshmem_bootstrap_uid",
-                "nvshmem_transport_ibrc"
-	]
-	cudnn = true
-	nvrtc = true
-	others = VersionNumber(cuda_version) >= v"13"
-	if cudnn
+                # "libnvshmem_host",
+                # "nvshmem_bootstrap_uid",
+                # "nvshmem_transport_ibrc"
+        ]
+        cudnn = VersionNumber(cuda_version) < v"13"
+        nvrtc = VersionNumber(cuda_version) < v"13"
+        others = false # VersionNumber(cuda_version) >= v"13"
+        if cudnn
         append!(libs, String[
                 "libcudnn_engines_precompiled",
                 "libcudnn_heuristic",
@@ -890,26 +1092,27 @@ for gpu in ("none", "cuda", "rocm"), mode in ("opt", "dbg"), cuda_version in ("n
                 "libcudnn_ops",
                 "libcudnn_graph",
                 "libcudnn_engines_runtime_compiled",
-		])
-	end
-	if nvrtc
+                "libcudnn_engines_tensor_ir",
+                ])
+        end
+        if nvrtc
         append!(libs, String[
                 "libnvrtc",
                 "libnvrtc-builtins",
-		])
-	end
-	if others
+                ])
+        end
+        if others
             append!(libs, String[
-				"libcufft",
+                                "libcufft",
                 "libnvJitLink",
                 "libcudart",
                 "libcublasLt",
                 "libcublas",
                 "libcusolver",
                 "libcusparse",
-		]
-		)
-	end
+                ]
+                )
+        end
         for lib in libs
             san = replace(lib, "-" => "_")
             push!(products,
@@ -919,33 +1122,33 @@ for gpu in ("none", "cuda", "rocm"), mode in ("opt", "dbg"), cuda_version in ("n
         push!(products, ExecutableProduct(["ptxas"], :ptxas, "lib/cuda/bin"))
         push!(products, ExecutableProduct(["fatbinary"], :fatbinary, "lib/cuda/bin"))
         push!(products, FileProduct("lib/cuda/nvvm/libdevice/libdevice.10.bc", :libdevice))
-        push!(products, FileProduct("lib/libnvshmem_device.bc", :libnvshmem_device))
     end
 
     if gpu == "rocm"
 
+        for lib in (
+            "librccl",
+            "librocm-core",
+            "libamdhip64",
+            "libhiprtc-builtins",
+            "libhiprtc",
+            # librocm_smi64 is gone from ROCm 10.2; XLA and RCCL use libamd_smi
+            # (copied from bazel-bin/_solib_local above) since ROCm 7.13.
+            "librocprofiler-register",
+            #"librocm_sysdeps_numa",
 
-    	for lib in (
-		"librccl",
-		"librocm-core",
-		"libamdhip64",
-		"libhiprtc-builtins",
-		"libhiprtc",
-		"librocm_smi64",
-		"librocprofiler-register",
-		#"librocm_sysdeps_numa",
-
-		"libhipfft",
-		"libhipsolver",
-		"libhipsolver_fortran",
-		"libhsa-runtime64",
-		"librocsolver",
-	)
-	    san = replace(lib, "-" => "_")
-	    push!(products,
+            "libhipfft",
+            "libhipsolver",
+            "libhsa-runtime64",
+            "librocsolver",
+            )
+            san = replace(lib, "-" => "_")
+            push!(products,
                   LibraryProduct([lib, lib], Symbol(san);
                                  dont_dlopen=true, dlopen_flags=[:RTLD_LOCAL]))
-	end
+        end
+        push!(products, ExecutableProduct(["ld.lld"], :ld_lld, "lib/llvm/bin"))
+        push!(products, FileProduct("lib/amdgcn/bitcode/ocml.bc", :ocml_bc))
     end
 
     push!(builds, (;
